@@ -24,7 +24,7 @@ val hasReleaseSigning =
 
 android {
     namespace = "com.ajaydx.ajaydx"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = maxOf(37, flutter.compileSdkVersion)
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
