@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -54,8 +57,23 @@ jobs:
       - name: Build release APK (arm64)
         run: flutter build apk --release --target-platform android-arm64
 
+      - name: Prepare named APK copy
+        run: cp build/app/outputs/flutter-apk/app-release.apk AjayDX.apk
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: AjayDX-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: AjayDX.apk
+
+      - name: Publish GitHub Release (Direct Download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git push origin --delete "$TAG" 2>/dev/null || true
+          gh release create "$TAG" AjayDX.apk \
+            --title "AjayDX v2 (3 Bots + Mix Reply)" \
+            --notes "Direct installable Android APK (arm64, Android 7.0+). Includes Mix Reply, ChatGPT, Gemini, and Perplexity." \
+            --latest
