@@ -22,7 +22,7 @@ A fast, lightweight, matte-dark **multi-AI comparison app** built with Flutter (
 ## Cloud Release APK Build (GitHub Actions)
 Push this repository to GitHub (`main` or `master` branch). GitHub Actions (`.github/workflows/build_apk.yml`) automatically runs `flutter pub get`, `flutter analyze`, and `flutter build apk --release`, then uploads **`AjayDX-APK`** containing `app-release.apk`.
 
-Release builds automatically fall back to debug signing when `android/key.properties` is absent, so the generated APK can be installed directly on Android devices (Android 6.0+ / `minSdk 23`).
+Release builds automatically fall back to debug signing when `android/key.properties` is absent, so the generated APK can be installed directly on Android devices (Android 7.0+ / `minSdk 24`).
 
 ## Local Development
 ```bash

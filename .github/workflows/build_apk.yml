@@ -13,7 +13,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -26,6 +26,14 @@ jobs:
 
       - name: Install dependencies
         run: flutter pub get
+
+      - name: Patch flutter_inappwebview_android for AGP 9
+        run: |
+          CACHE_DIR="${PUB_CACHE:-$HOME/.pub-cache}"
+          find "$CACHE_DIR" -name "build.gradle" -path "*/flutter_inappwebview_android-*/android/build.gradle" | while read -r FILE; do
+            sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" "$FILE"
+            echo "Patched $FILE"
+          done
 
       - name: Analyze code
         continue-on-error: true
