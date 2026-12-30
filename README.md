@@ -1,34 +1,23 @@
 # AjayDX
 
-A fast, lightweight, matte-dark **multi-AI comparison app** built with Flutter (Dart) — zero backend, zero paid API keys, powered by your own logged-in accounts across 6 official AI websites.
+Fast, lightweight, matte-dark **multi-AI comparison app** built with Flutter (Android) — zero backend, zero paid API keys.
 
-## Included AIs
-- **ChatGPT** — `https://chatgpt.com`
-- **Gemini** — `https://gemini.google.com`
-- **Claude** — `https://claude.ai`
-- **Perplexity** — `https://www.perplexity.ai`
-- **DeepSeek** — `https://chat.deepseek.com`
-- **Grok** — `https://grok.com`
+## Tabs (3 Bots + Mix Reply)
+1. **Mix Reply** *(default landing screen)* — side-by-side response cards, auto-generated offline **Quick Common Points**, 1-tap **Smart Mix (1 Final Answer)**, Copy Mix, Share Mix, and Refresh.
+2. **ChatGPT** — `https://chatgpt.com`
+3. **Gemini** — `https://gemini.google.com`
+4. **Perplexity** — `https://www.perplexity.ai`
 
 ## Key Features
-- **Lazy-Loaded `IndexedStack`**: Only ChatGPT mounts on cold start; other AIs mount on first tap and stay alive in the background with zero `PageView` gesture conflicts.
-- **Single-Box Multi-AI Composer**: Sends once to fill all loaded AIs, queues `pendingPrompt` for unopened tabs, and always copies to clipboard as a backup.
-- **Auto-Fill & Optional Auto-Send Mode**: Defaults to safe Auto-Fill mode with a persisted overflow toggle for trying Auto-Send.
-- **Voice Typing (`hi_IN` / `en_IN`)**: Matches the instant `HI | EN` language toggle with graceful permission/engine error handling.
-- **Local Prompt History Drawer**: Saved via `shared_preferences` with real-time search, tap-to-load, individual delete, and confirmed `Clear All`.
-- **Quick Actions**: `Prev AI`, `Next AI`, `Copy Reply` (with paste/edit fallback sheet), `Share`, and `Re-Paste`.
-- **Login & Offline Resilience**: Persistent cookies/storage, `Login Help` dialog, `Open in Browser`, `Desktop/Mobile Mode`, `Clear Current Cache`, and matte-dark offline retry card.
+- **Simultaneous Parallel Send** using `Future.wait([...])` with **Auto-Send / Auto-Fill** toggle and **Pending Prompt Queue**.
+- **Staggered Fast Boot**: paints Mix Reply on Frame 1; initializes the 3 persistent WebViews staggered at 250ms, 550ms, and 850ms.
+- **Smart Throttled Polling**: 900ms extraction poll only after Send/Smart Mix/Refresh; auto-stops on stability (3 unchanged checks) or 45s cap; pauses in background.
+- **Voice Typing** (`en_IN` / `hi_IN`), **Local History Drawer** (search, reuse, copy, share, delete, Clear All, legacy-safe decoding), **Live English / Hindi toggle**, and **Settings** sheet.
+- **Low-Lag Matte Dark UI** (`#0B0D12` / `#141821` / `#1B202C`) with crisp 1px neon borders and `RepaintBoundary` isolation.
 
 ## Cloud Release APK Build (GitHub Actions)
-Push this repository to GitHub (`main` or `master` branch). GitHub Actions (`.github/workflows/build_apk.yml`) automatically runs `flutter pub get`, `flutter analyze`, and `flutter build apk --release`, then uploads **`AjayDX-APK`** containing `app-release.apk`.
+Push to `main` or `master` (or click **Run workflow** in the **Actions** tab). GitHub Actions builds the arm64 release APK and uploads **`AjayDX-APK`**.
 
-Release builds automatically fall back to debug signing when `android/key.properties` is absent, so the generated APK can be installed directly on Android devices (Android 7.0+ / `minSdk 24`).
+*(If you need a universal APK for older 32-bit devices, run `flutter build apk --release` without `--target-platform android-arm64`.)*
 
-## Local Development
-```bash
-flutter pub get
-dart run flutter_launcher_icons
-flutter analyze
-flutter test
-flutter build apk --release
-```
+Release builds fall back to debug signing when `android/key.properties` is absent (`minSdk 24`, `compileSdk 37`).

@@ -24,6 +24,16 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -36,11 +46,13 @@ jobs:
           done
 
       - name: Analyze code
-        continue-on-error: true
         run: flutter analyze
 
-      - name: Build release APK
-        run: flutter build apk --release
+      - name: Run tests
+        run: flutter test
+
+      - name: Build release APK (arm64)
+        run: flutter build apk --release --target-platform android-arm64
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

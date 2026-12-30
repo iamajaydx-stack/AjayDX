@@ -1,12 +1,12 @@
 import 'dart:convert';
 
-/// Builds defensive, JSON-escaped JavaScript snippets for injecting prompts,
-/// triggering optional auto-send clicks, and extracting assistant replies.
+/// Framework-safe JS injection and DOM reply extraction helpers for
+/// ChatGPT, Gemini, and Perplexity WebViews.
 class JsInjector {
   JsInjector._();
 
-  /// Returns a JS expression that fills the active chat composer box and
-  /// returns `'filled'` or `'not_found'`. Never throws uncaught exceptions.
+  /// Fills the visible chat input box cleanly across React, ProseMirror,
+  /// Quill, and contenteditable editors. Returns `'filled'` or `'not_found'`.
   static String buildFillScript(String prompt) {
     final encodedPrompt = jsonEncode(prompt);
     return '''
@@ -15,11 +15,13 @@ class JsInjector {
     var text = $encodedPrompt;
     var selectors = [
       '#prompt-textarea',
+      'rich-textarea div.ql-editor[contenteditable="true"]',
       'div.ql-editor[contenteditable="true"]',
       'div.ql-editor',
       'div.ProseMirror[contenteditable="true"]',
       'div[contenteditable="true"][role="textbox"]',
       'div[contenteditable="true"]',
+      'textarea[placeholder]',
       'textarea:not([disabled]):not([readonly])',
       'div[role="textbox"]'
     ];
@@ -36,7 +38,8 @@ class JsInjector {
 
     var target = null;
     for (var i = 0; i < selectors.length; i++) {
-      var list = document.querySelectorAll(selectors[i]);
+      var list;
+      try { list = document.querySelectorAll(selectors[i]); } catch (_e) { continue; }
       for (var j = list.length - 1; j >= 0; j--) {
         if (isVisible(list[j])) {
           target = list[j];
@@ -53,8 +56,8 @@ class JsInjector {
     var tag = (target.tagName || '').toUpperCase();
     if (tag === 'TEXTAREA' || tag === 'INPUT') {
       var proto = tag === 'TEXTAREA'
-        ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
-        : window.HTMLInputElement && window.HTMLInputElement.prototype;
+        ? (window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype)
+        : (window.HTMLInputElement && window.HTMLInputElement.prototype);
       var descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
       if (descriptor && descriptor.set) {
         descriptor.set.call(target, text);
@@ -67,7 +70,6 @@ class JsInjector {
       return 'filled';
     }
 
-    // ContentEditable editors (ProseMirror, Quill, Slate, Lexical)
     try {
       var sel = window.getSelection();
       var range = document.createRange();
@@ -107,18 +109,19 @@ class JsInjector {
     target.dispatchEvent(new Event('change', { bubbles: true }));
     target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' }));
     return 'filled';
-  } catch (err) {
+  } catch (_err) {
     return 'not_found';
   }
 })();
 ''';
   }
 
-  /// Returns a JS expression that tries to click a visible, enabled Send/Submit
-  /// button safely. Returns `'sent'` if clicked, otherwise `'not_found'`.
-  static String buildAutoSendScript(List<String> extraSelectors) {
+  /// Tries resilient submit button selectors first; falls back to dispatching
+  /// Enter key events on the active chat input.
+  /// Returns `'sent'`, `'enter_fallback'`, or `'not_found'`.
+  static String buildSubmitScript(List<String> submitSelectors) {
     final allSelectors = <String>[
-      ...extraSelectors,
+      ...submitSelectors,
       'button[data-testid="send-button"]',
       'button[aria-label*="send" i]',
       'button[aria-label*="submit" i]',
@@ -143,100 +146,156 @@ class JsInjector {
 
     for (var i = 0; i < selectors.length; i++) {
       var list;
-      try {
-        list = document.querySelectorAll(selectors[i]);
-      } catch (_selErr) {
-        continue;
-      }
+      try { list = document.querySelectorAll(selectors[i]); } catch (_e) { continue; }
       for (var j = list.length - 1; j >= 0; j--) {
         var btn = list[j];
         if (!isClickable(btn)) continue;
         var label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || '')).toLowerCase();
-        if (label.indexOf('stop') !== -1 || label.indexOf('attach') !== -1 || label.indexOf('voice') !== -1 || label.indexOf('mic') !== -1) {
+        if (label.indexOf('stop') !== -1 || label.indexOf('attach') !== -1 || label.indexOf('voice') !== -1 || label.indexOf('mic') !== -1 || label.indexOf('upload') !== -1) {
           continue;
         }
         btn.click();
         return 'sent';
       }
     }
+
+    var active = document.activeElement;
+    if (active && active !== document.body) {
+      var opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      active.dispatchEvent(new KeyboardEvent('keydown', opts));
+      active.dispatchEvent(new KeyboardEvent('keypress', opts));
+      active.dispatchEvent(new KeyboardEvent('keyup', opts));
+      return 'enter_fallback';
+    }
     return 'not_found';
-  } catch (err) {
+  } catch (_err) {
     return 'not_found';
   }
 })();
 ''';
   }
 
-  /// Returns a JSON-encoded string `{ "source": "selection"|"assistant"|"none", "text": "..." }`.
-  static String buildExtractReplyScript(List<String> assistantSelectors) {
+  /// Inspects the page heuristically for login/captcha blocks and extracts
+  /// the latest visible assistant message cleanly inside try/catch.
+  /// Returns JSON string `{ "state": "login"|"ok"|"empty", "text": "..." }`.
+  static String buildInspectAndExtractScript(List<String> assistantSelectors) {
     final encodedSelectors = jsonEncode(assistantSelectors);
     return '''
 (function() {
   try {
-    var selected = '';
+    var href = (window.location && window.location.href ? window.location.href : '').toLowerCase();
+    var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+
+    var hasPasswordInput = false;
     try {
-      var sel = window.getSelection();
-      if (sel) selected = (sel.toString() || '').trim();
-    } catch (_sErr) {}
-    if (selected.length > 0) {
-      return JSON.stringify({ source: 'selection', text: selected });
-    }
+      var pw = document.querySelector('input[type="password"]');
+      if (pw) {
+        var pwRect = pw.getBoundingClientRect();
+        hasPasswordInput = pwRect.width > 0 && pwRect.height > 0;
+      }
+    } catch (_pwErr) {}
+
+    var loginUrl = href.indexOf('accounts.google.com') !== -1 ||
+      href.indexOf('challenges.cloudflare.com') !== -1 ||
+      href.indexOf('/auth/login') !== -1 ||
+      href.indexOf('/login') !== -1 ||
+      href.indexOf('/signin') !== -1;
 
     var selectors = $encodedSelectors;
     var fallbacks = [
       '[data-message-author-role="assistant"]',
+      'model-response message-content',
       'message-content',
-      '.font-claude-response',
-      '.ds-markdown',
+      'article',
       '.markdown',
-      '.prose',
-      'article'
+      '[class*="prose"]'
     ];
     var all = selectors.concat(fallbacks);
 
+    var extracted = '';
     for (var i = 0; i < all.length; i++) {
       var nodes;
-      try {
-        nodes = document.querySelectorAll(all[i]);
-      } catch (_qErr) {
-        continue;
-      }
+      try { nodes = document.querySelectorAll(all[i]); } catch (_qErr) { continue; }
       for (var j = nodes.length - 1; j >= 0; j--) {
         var node = nodes[j];
         var rect = node.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
-        var txt = (node.innerText || node.textContent || '').trim();
+        var clone = node.cloneNode(true);
+        try {
+          var noise = clone.querySelectorAll('button, svg, script, style, nav');
+          for (var n = 0; n < noise.length; n++) {
+            noise[n].remove();
+          }
+        } catch (_cErr) {}
+        var txt = (clone.innerText || clone.textContent || '').trim();
         if (txt.length >= 2) {
-          return JSON.stringify({ source: 'assistant', text: txt });
+          extracted = txt;
+          break;
         }
       }
+      if (extracted.length > 0) break;
     }
-    return JSON.stringify({ source: 'none', text: '' });
-  } catch (err) {
-    return JSON.stringify({ source: 'none', text: '' });
+
+    var captchaText = bodyText.indexOf('verify you are human') !== -1 ||
+      bodyText.indexOf('checking your browser') !== -1 ||
+      bodyText.indexOf('unusual traffic') !== -1;
+
+    if (captchaText || ((loginUrl || hasPasswordInput) && extracted.length < 40)) {
+      return JSON.stringify({ state: 'login', text: '' });
+    }
+
+    if (extracted.length > 0) {
+      return JSON.stringify({ state: 'ok', text: extracted });
+    }
+
+    var softLogin = bodyText.indexOf('sign in to continue') !== -1 ||
+      bodyText.indexOf('log in to continue') !== -1 ||
+      bodyText.indexOf('log in or sign up') !== -1;
+    if (softLogin) {
+      return JSON.stringify({ state: 'login', text: '' });
+    }
+
+    return JSON.stringify({ state: 'empty', text: '' });
+  } catch (_err) {
+    return JSON.stringify({ state: 'empty', text: '' });
   }
 })();
 ''';
   }
 
-  /// Parses the string returned from `evaluateJavascript(buildExtractReplyScript(...))`.
-  static ({String source, String text}) parseExtractResult(dynamic raw) {
-    if (raw == null) return (source: 'none', text: '');
+  /// Checks if the result from `buildFillScript` indicates success.
+  static bool isFillSuccess(dynamic raw) {
+    return _cleanToken(raw) == 'filled';
+  }
+
+  /// Checks if the result from `buildSubmitScript` indicates submit fired.
+  static bool isSubmitSuccess(dynamic raw) {
+    final token = _cleanToken(raw);
+    return token == 'sent' || token == 'enter_fallback';
+  }
+
+  /// Safely parses `{ state, text }`, tolerating double-encoded WebView JSON.
+  static ({String state, String text}) parseInspectResult(dynamic raw) {
+    if (raw == null) return (state: 'empty', text: '');
     try {
       dynamic decoded = raw;
       if (raw is String) {
         decoded = jsonDecode(raw);
-        // Android WebView can occasionally double-encode JSON strings.
         if (decoded is String) {
           decoded = jsonDecode(decoded);
         }
       }
       if (decoded is Map) {
-        final source = (decoded['source'] ?? 'none').toString();
+        final state = (decoded['state'] ?? 'empty').toString().toLowerCase();
         final text = (decoded['text'] ?? '').toString().trim();
-        return (source: source, text: text);
+        return (state: state, text: text);
       }
     } catch (_) {}
-    return (source: 'none', text: '');
+    return (state: 'empty', text: '');
+  }
+
+  static String _cleanToken(dynamic raw) {
+    if (raw == null) return '';
+    return raw.toString().replaceAll('"', '').trim().toLowerCase();
   }
 }

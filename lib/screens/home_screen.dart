@@ -1,105 +1,85 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../controllers/ajaydx_controller.dart';
 import '../i18n/app_strings.dart';
-import '../models/ai_service.dart';
-import '../services/js_injector.dart';
+import '../models/ai_bot.dart';
 import '../services/storage_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/ai_tab_bar.dart';
 import '../widgets/ai_webview_pane.dart';
-import '../widgets/helper_sheets.dart';
 import '../widgets/history_drawer.dart';
+import '../widgets/mix_reply_view.dart';
 import '../widgets/neon_wordmark.dart';
-import '../widgets/quick_action_bar.dart';
+import '../widgets/settings_sheet.dart';
 import '../widgets/unified_composer.dart';
 
-enum _OverflowAction {
-  reload,
-  toggleAutoSend,
-  openInBrowser,
-  toggleDesktopMode,
-  clearCache,
-  loginHelp,
-}
-
+/// Main shell hosting exactly 4 instant-switch tabs inside one IndexedStack:
+/// 0: Mix Reply (default landing screen)
+/// 1: ChatGPT, 2: Gemini, 3: Perplexity (3 persistent WebViews).
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({
-    super.key,
-    required this.storage,
-    required this.initialLanguage,
-    required this.initialAutoSend,
-    required this.initialDesktopMode,
-    required this.initialLastPrompt,
-    required this.initialHistory,
-  });
+  const HomeScreen({super.key, required this.storage});
 
   final StorageService storage;
-  final AppLanguage initialLanguage;
-  final bool initialAutoSend;
-  final bool initialDesktopMode;
-  final String initialLastPrompt;
-  final List<PromptHistoryItem> initialHistory;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final TextEditingController _composerController = TextEditingController();
   final FocusNode _composerFocus = FocusNode();
+  final ValueNotifier<bool> _isListening = ValueNotifier<bool>(false);
 
+  late final AjaydxController _controller;
   final SpeechToText _speech = SpeechToText();
   bool _speechInitialized = false;
-  bool _isListening = false;
   String _speechBaseText = '';
-
-  late AppLanguage _language;
-  late bool _autoSendEnabled;
-  late bool _desktopMode;
-  late String _lastPrompt;
-  late List<PromptHistoryItem> _history;
-
-  // Lazy-loading WebView state: only ChatGPT (index 0) mounts on cold start.
-  int _activeIndex = 0;
-  final Set<int> _mountedIndices = <int>{0};
-  final Map<String, InAppWebViewController> _controllers =
-      <String, InAppWebViewController>{};
-  final Map<String, String> _pendingPrompts = <String, String>{};
-  final Map<String, AiDispatchStatus> _tabStatuses =
-      <String, AiDispatchStatus>{};
-
-  bool _isSending = false;
   DateTime? _lastBackPress;
 
-  AppStrings get _strings => AppStrings.of(_language);
-  AiService get _activeService => kAiServices[_activeIndex];
+  AppStrings get _strings => _controller.strings;
 
   @override
   void initState() {
     super.initState();
-    _language = widget.initialLanguage;
-    _autoSendEnabled = widget.initialAutoSend;
-    _desktopMode = widget.initialDesktopMode;
-    _lastPrompt = widget.initialLastPrompt;
-    _history = List<PromptHistoryItem>.from(widget.initialHistory);
+    WidgetsBinding.instance.addObserver(this);
+    _controller = AjaydxController(storage: widget.storage);
+
+    // Paint Frame 1 immediately; hydrate history & stagger WebViews after.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _controller.bootstrapAfterFirstFrame();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _controller.handleAppLifecycle(state);
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (_isListening.value) {
+        unawaited(_stopListening());
+      }
+    }
   }
 
   @override
   void dispose() {
-    _composerController.dispose();
-    _composerFocus.dispose();
-    if (_isListening) {
+    WidgetsBinding.instance.removeObserver(this);
+    if (_isListening.value) {
       unawaited(_speech.stop());
     }
+    _isListening.dispose();
+    _composerController.dispose();
+    _composerFocus.dispose();
+    _controller.dispose();
     super.dispose();
   }
 
@@ -114,11 +94,13 @@ class _HomeScreenState extends State<HomeScreen> {
         content: Row(
           children: <Widget>[
             Icon(
-              isError ? Icons.error_outline_rounded : Icons.check_circle_rounded,
-              size: 17,
-              color: isError ? AppColors.error : AppColors.brightCyan,
+              isError
+                  ? Icons.error_outline_rounded
+                  : Icons.check_circle_rounded,
+              size: 16,
+              color: isError ? AppColors.error : AppColors.chatgpt,
             ),
-            const SizedBox(width: 9),
+            const SizedBox(width: 8),
             Expanded(
               child: Text(
                 message,
@@ -132,83 +114,70 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _selectTab(int index) {
-    if (index < 0 || index >= kAiServices.length) return;
-    setState(() {
-      _activeIndex = index;
-      _mountedIndices.add(index);
-    });
-    final service = kAiServices[index];
-    if (_controllers.containsKey(service.id) &&
-        _pendingPrompts.containsKey(service.id)) {
-      unawaited(_flushPendingPrompt(service));
+  Future<void> _copyText(String text, {String? customMessage}) async {
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) {
+      _showSnack(_strings.nothingToCopy, isError: true);
+      return;
     }
-  }
-
-  void _prevTab() {
-    final prev = (_activeIndex - 1 + kAiServices.length) % kAiServices.length;
-    _selectTab(prev);
-  }
-
-  void _nextTab() {
-    final next = (_activeIndex + 1) % kAiServices.length;
-    _selectTab(next);
-  }
-
-  Future<void> _toggleLanguage() async {
-    if (_isListening) {
-      await _stopListening();
-    }
-    final next = _language == AppLanguage.en ? AppLanguage.hi : AppLanguage.en;
-    setState(() {
-      _language = next;
-    });
-    await widget.storage.saveLanguage(next);
-  }
-
-  Future<void> _toggleAutoSend() async {
-    final next = !_autoSendEnabled;
-    setState(() {
-      _autoSendEnabled = next;
-    });
-    await widget.storage.saveAutoSend(next);
-    _showSnack(_strings.autoSendToggled(next));
-  }
-
-  Future<void> _toggleDesktopMode() async {
-    final next = !_desktopMode;
-    setState(() {
-      _desktopMode = next;
-    });
-    await widget.storage.saveDesktopMode(next);
-    _showSnack(_strings.desktopModeToggled(next));
-  }
-
-  Future<void> _reloadCurrentAi() async {
-    final controller = _controllers[_activeService.id];
-    if (controller == null) return;
     try {
-      await controller.reload();
+      await Clipboard.setData(ClipboardData(text: cleaned));
+      _showSnack(customMessage ?? _strings.copied);
     } catch (_) {}
   }
 
-  Future<void> _clearCurrentCache() async {
+  Future<void> _shareText(String text) async {
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) {
+      _showSnack(_strings.nothingToShare, isError: true);
+      return;
+    }
     try {
-      await InAppWebViewController.clearAllCache(includeDiskFiles: true);
-    } catch (_) {}
-    await _reloadCurrentAi();
-    _showSnack(_strings.cacheCleared);
+      await SharePlus.instance.share(ShareParams(text: cleaned));
+    } catch (_) {
+      await _copyText(cleaned);
+    }
   }
 
-  Future<void> _openCurrentInBrowser() async {
-    String urlStr = _activeService.url;
-    final controller = _controllers[_activeService.id];
-    if (controller != null) {
+  Future<void> _copyMix() async {
+    final combined = _controller.buildCombinedMixText();
+    await _copyText(combined);
+  }
+
+  Future<void> _shareMix() async {
+    final combined = _controller.buildCombinedMixText();
+    await _shareText(combined);
+  }
+
+  Future<void> _refreshExtract() async {
+    _showSnack(_strings.refreshingReplies);
+    await _controller.refreshAllExtractions();
+  }
+
+  Future<void> _handleSmartMix() async {
+    final completed = _controller.completedReplies();
+    if (completed.isEmpty) {
+      _showSnack(_strings.smartMixNeedsReply, isError: true);
+      return;
+    }
+    final result = await _controller.triggerSmartMix();
+    if (!mounted) return;
+    if (result.sent && result.targetBot != null) {
+      _showSnack(_strings.smartMixSent(result.targetBot!.name));
+    } else if (result.prompt.isNotEmpty) {
+      _showSnack(_strings.smartMixNoBotReady);
+    }
+  }
+
+  Future<void> _openBotInBrowser(AiBot bot) async {
+    var urlStr = bot.url;
+    final bridge = _controller.bridgeFor(bot.id);
+    if (bridge != null) {
       try {
-        final current = await controller.getUrl();
+        final current = await bridge.getCurrentUrl();
         if (current != null &&
-            (current.scheme == 'http' || current.scheme == 'https')) {
-          urlStr = current.toString();
+            (current.startsWith('http://') || current.startsWith('https://'))) {
+          urlStr = current;
         }
       } catch (_) {}
     }
@@ -231,311 +200,60 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _openLoginHelp() {
-    unawaited(
-      showLoginHelpDialog(
-        context: context,
-        strings: _strings,
-        isDesktopMode: _desktopMode,
-        onOpenInBrowser: () => unawaited(_openCurrentInBrowser()),
-        onToggleDesktopMode: () => unawaited(_toggleDesktopMode()),
-      ),
-    );
-  }
-
-  void _handleOverflowAction(_OverflowAction action) {
-    switch (action) {
-      case _OverflowAction.reload:
-        unawaited(_reloadCurrentAi());
-      case _OverflowAction.toggleAutoSend:
-        unawaited(_toggleAutoSend());
-      case _OverflowAction.openInBrowser:
-        unawaited(_openCurrentInBrowser());
-      case _OverflowAction.toggleDesktopMode:
-        unawaited(_toggleDesktopMode());
-      case _OverflowAction.clearCache:
-        unawaited(_clearCurrentCache());
-      case _OverflowAction.loginHelp:
-        _openLoginHelp();
-    }
-  }
-
-  Future<String> _normalizeEvalResult(dynamic raw) async {
-    if (raw == null) return '';
-    return raw.toString().replaceAll('"', '').trim().toLowerCase();
-  }
-
-  Future<AiDispatchStatus> _injectPromptIntoService(
-    AiService service,
-    String prompt, {
-    required bool allowAutoSend,
-  }) async {
-    final controller = _controllers[service.id];
-    if (controller == null) return AiDispatchStatus.queued;
-
-    try {
-      final rawFill = await controller.evaluateJavascript(
-        source: JsInjector.buildFillScript(prompt),
-      );
-      final fillStatus = await _normalizeEvalResult(rawFill);
-      if (fillStatus != 'filled') {
-        return AiDispatchStatus.copied;
-      }
-
-      if (allowAutoSend) {
-        await Future<void>.delayed(const Duration(milliseconds: 350));
-        if (!mounted) return AiDispatchStatus.filled;
-        final activeCtrl = _controllers[service.id];
-        if (activeCtrl == null) return AiDispatchStatus.filled;
-        final rawSend = await activeCtrl.evaluateJavascript(
-          source: JsInjector.buildAutoSendScript(service.submitSelectors),
-        );
-        final sendStatus = await _normalizeEvalResult(rawSend);
-        if (sendStatus == 'sent') {
-          return AiDispatchStatus.sent;
-        }
-      }
-
-      return AiDispatchStatus.filled;
-    } catch (_) {
-      return AiDispatchStatus.copied;
-    }
-  }
-
-  Future<void> _flushPendingPrompt(AiService service) async {
-    final queued = _pendingPrompts.remove(service.id);
-    if (queued == null || queued.trim().isEmpty) return;
-
-    // Give SPAs a brief moment to hydrate their chat input after onLoadStop.
-    await Future<void>.delayed(const Duration(milliseconds: 650));
-    if (!mounted) return;
-    if (!_controllers.containsKey(service.id)) {
-      _pendingPrompts[service.id] = queued;
-      return;
-    }
-
-    final status = await _injectPromptIntoService(
-      service,
-      queued,
-      allowAutoSend: _autoSendEnabled,
-    );
-    if (!mounted) return;
-    setState(() {
-      _tabStatuses[service.id] = status;
-    });
-    if (status == AiDispatchStatus.filled || status == AiDispatchStatus.sent) {
-      _showSnack(_strings.promptLoaded(service.name));
-    }
-  }
-
   Future<void> _handleSend() async {
     final prompt = _composerController.text.trim();
-    if (prompt.isEmpty || _isSending) return;
+    if (prompt.isEmpty) return;
 
-    if (_isListening) {
+    if (_isListening.value) {
       await _stopListening();
     }
 
     _composerFocus.unfocus();
-    setState(() {
-      _isSending = true;
-      _lastPrompt = prompt;
-    });
+    final result = await _controller.sendPrompt(prompt);
+    if (!result.accepted) return;
 
-    // Clear composer immediately for snappy UX.
     _composerController.clear();
-
-    // 1. Copy to clipboard immediately as a universal backup.
-    try {
-      await Clipboard.setData(ClipboardData(text: prompt));
-    } catch (_) {}
-
-    // 2. Save to local history JSON storage safely.
-    final updatedHistory = await widget.storage.addHistoryItem(_history, prompt);
-    if (mounted) {
-      setState(() {
-        _history = updatedHistory;
-      });
+    if (result.hadQueued) {
+      _showSnack(_strings.queuedBotsNotice);
+    } else if (result.sentMode) {
+      _showSnack(_strings.sentToAllBots);
+    } else {
+      _showSnack(_strings.filledAllBots);
     }
+  }
 
-    // 3. Dispatch to all 6 AIs (inject loaded ones, queue unmounted ones).
-    int sentCount = 0;
-    int filledCount = 0;
-    int queuedCount = 0;
-
-    final nextStatuses = Map<String, AiDispatchStatus>.from(_tabStatuses);
-    final futures = <Future<void>>[];
-
-    for (var i = 0; i < kAiServices.length; i++) {
-      final service = kAiServices[i];
-      final isMounted = _mountedIndices.contains(i);
-      final hasController = _controllers.containsKey(service.id);
-
-      if (isMounted && hasController) {
-        futures.add(() async {
-          final status = await _injectPromptIntoService(
-            service,
-            prompt,
-            allowAutoSend: _autoSendEnabled,
-          );
-          nextStatuses[service.id] = status;
-          if (status == AiDispatchStatus.sent) {
-            sentCount++;
-          } else if (status == AiDispatchStatus.filled) {
-            filledCount++;
-          }
-        }());
-      } else {
-        _pendingPrompts[service.id] = prompt;
-        nextStatuses[service.id] = AiDispatchStatus.queued;
-        queuedCount++;
+  Future<void> _handlePaste() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final text = data?.text;
+      if (text == null || text.isEmpty) {
+        _showSnack(_strings.clipboardEmpty);
+        return;
       }
-    }
-
-    await Future.wait(futures);
-    if (!mounted) return;
-    setState(() {
-      _tabStatuses
-        ..clear()
-        ..addAll(nextStatuses);
-      _isSending = false;
-    });
-
-    if (sentCount > 0) {
-      _showSnack(_strings.sentAndCopied);
-    } else if (filledCount > 0) {
-      _showSnack(_strings.filledAndCopied);
-    } else if (queuedCount > 0) {
-      _showSnack(_strings.queuedAndCopied);
-    } else {
-      _showSnack(_strings.rePasteCopiedOnly);
-    }
-  }
-
-  Future<({String source, String text})> _extractActiveReply() async {
-    final controller = _controllers[_activeService.id];
-    if (controller == null) return (source: 'none', text: '');
-    try {
-      final raw = await controller.evaluateJavascript(
-        source: JsInjector.buildExtractReplyScript(
-          _activeService.assistantSelectors,
-        ),
+      final current = _composerController.text;
+      final combined = current.trim().isEmpty ? text : '$current\n$text';
+      _composerController.value = TextEditingValue(
+        text: combined,
+        selection: TextSelection.collapsed(offset: combined.length),
       );
-      return JsInjector.parseExtractResult(raw);
+      _composerFocus.requestFocus();
     } catch (_) {
-      return (source: 'none', text: '');
+      _showSnack(_strings.clipboardEmpty);
     }
   }
 
-  Future<void> _copyText(String text, {String? customMessage}) async {
-    try {
-      await Clipboard.setData(ClipboardData(text: text));
-      _showSnack(customMessage ?? _strings.replyCopied);
-    } catch (_) {}
+  void _handleClearComposer() {
+    _composerController.clear();
+    _composerFocus.requestFocus();
   }
 
-  Future<void> _shareText(String text) async {
-    final cleaned = text.trim();
-    if (cleaned.isEmpty) {
-      _showSnack(_strings.nothingToShare, isError: true);
-      return;
-    }
-    try {
-      await SharePlus.instance.share(ShareParams(text: cleaned));
-    } catch (_) {
-      await _copyText(cleaned);
-    }
-  }
-
-  Future<void> _handleCopyReply() async {
-    final extracted = await _extractActiveReply();
-    if (!mounted) return;
-    if (extracted.text.isNotEmpty) {
-      final msg = extracted.source == 'selection'
-          ? _strings.selectionCopied
-          : _strings.replyCopied;
-      await _copyText(extracted.text, customMessage: msg);
-      return;
-    }
-
-    await showReplyFallbackSheet(
-      context: context,
-      strings: _strings,
-      initialText: '',
-      onCopy: (text) => unawaited(_copyText(text)),
-      onShare: (text) => unawaited(_shareText(text)),
-    );
-  }
-
-  Future<void> _handleShare() async {
-    final extracted = await _extractActiveReply();
-    if (!mounted) return;
-    if (extracted.text.isNotEmpty) {
-      await _shareText(extracted.text);
-      return;
-    }
-
-    final composerText = _composerController.text.trim();
-    if (composerText.isNotEmpty) {
-      await _shareText(composerText);
-      return;
-    }
-
-    if (_lastPrompt.trim().isNotEmpty) {
-      await _shareText(_lastPrompt);
-      return;
-    }
-
-    await showReplyFallbackSheet(
-      context: context,
-      strings: _strings,
-      initialText: '',
-      onCopy: (text) => unawaited(_copyText(text)),
-      onShare: (text) => unawaited(_shareText(text)),
-    );
-  }
-
-  Future<void> _handleRePaste() async {
-    final prompt = _lastPrompt.trim().isNotEmpty
-        ? _lastPrompt.trim()
-        : _composerController.text.trim();
-    if (prompt.isEmpty) {
-      _showSnack(_strings.noLastPrompt);
-      return;
-    }
-
-    try {
-      await Clipboard.setData(ClipboardData(text: prompt));
-    } catch (_) {}
-
-    final service = _activeService;
-    if (!_controllers.containsKey(service.id)) {
-      _pendingPrompts[service.id] = prompt;
-      setState(() {
-        _tabStatuses[service.id] = AiDispatchStatus.queued;
-      });
-      _showSnack(_strings.rePasteCopiedOnly);
-      return;
-    }
-
-    final status = await _injectPromptIntoService(
-      service,
-      prompt,
-      allowAutoSend: false,
-    );
-    if (!mounted) return;
-    setState(() {
-      _tabStatuses[service.id] = status;
-    });
-    if (status == AiDispatchStatus.filled) {
-      _showSnack(_strings.rePasteFilled);
-    } else {
-      _showSnack(_strings.rePasteCopiedOnly);
-    }
+  Future<void> _toggleAutoSend() async {
+    await _controller.toggleAutoSend();
+    _showSnack(_strings.autoSendToggled(_controller.autoSend.value));
   }
 
   Future<void> _handleMicTap() async {
-    if (_isListening) {
+    if (_isListening.value) {
       await _stopListening();
       return;
     }
@@ -547,9 +265,7 @@ class _HomeScreenState extends State<HomeScreen> {
       await _speech.stop();
     } catch (_) {}
     if (mounted) {
-      setState(() {
-        _isListening = false;
-      });
+      _isListening.value = false;
     }
   }
 
@@ -571,12 +287,12 @@ class _HomeScreenState extends State<HomeScreen> {
           onStatus: (status) {
             if (!mounted) return;
             if (status == 'done' || status == 'notListening') {
-              setState(() => _isListening = false);
+              _isListening.value = false;
             }
           },
-          onError: (error) {
+          onError: (_) {
             if (!mounted) return;
-            setState(() => _isListening = false);
+            _isListening.value = false;
             _showSnack(_strings.speechError, isError: true);
           },
         );
@@ -588,11 +304,11 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       _speechBaseText = _composerController.text.trimRight();
-      setState(() => _isListening = true);
+      _isListening.value = true;
 
       await _speech.listen(
         listenOptions: SpeechListenOptions(
-          localeId: _language.speechLocale,
+          localeId: _controller.language.value.speechLocale,
           partialResults: true,
           cancelOnError: true,
           listenMode: ListenMode.dictation,
@@ -601,8 +317,9 @@ class _HomeScreenState extends State<HomeScreen> {
           if (!mounted) return;
           final spoken = result.recognizedWords.trim();
           if (spoken.isEmpty) return;
-          final combined =
-              _speechBaseText.isEmpty ? spoken : '$_speechBaseText $spoken';
+          final combined = _speechBaseText.isEmpty
+              ? spoken
+              : '$_speechBaseText $spoken';
           _composerController.value = TextEditingValue(
             text: combined,
             selection: TextSelection.collapsed(offset: combined.length),
@@ -611,13 +328,13 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     } catch (_) {
       if (mounted) {
-        setState(() => _isListening = false);
+        _isListening.value = false;
       }
       _showSnack(_strings.speechUnavailable, isError: true);
     }
   }
 
-  void _loadPromptFromHistory(String text) {
+  void _selectPromptFromHistory(String text) {
     Navigator.of(context).pop();
     _composerController.value = TextEditingValue(
       text: text,
@@ -627,49 +344,99 @@ class _HomeScreenState extends State<HomeScreen> {
     _showSnack(_strings.promptLoadedToBox);
   }
 
-  Future<void> _deleteHistoryItem(String id) async {
-    final updated = await widget.storage.deleteHistoryItem(_history, id);
-    if (!mounted) return;
-    setState(() {
-      _history = updated;
-    });
-    _showSnack(_strings.itemDeleted);
+  Future<bool> _showConfirmDialog({
+    required String title,
+    required String body,
+    required String confirmLabel,
+  }) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Row(
+          children: <Widget>[
+            const Icon(
+              Icons.warning_amber_rounded,
+              color: AppColors.error,
+              size: 21,
+            ),
+            const SizedBox(width: 8),
+            Expanded(child: Text(title)),
+          ],
+        ),
+        content: Text(body),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(
+              _strings.cancel,
+              style: const TextStyle(color: AppColors.textSecondary),
+            ),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.error,
+              foregroundColor: AppColors.textPrimary,
+            ),
+            child: Text(
+              confirmLabel,
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+    return result == true;
   }
 
   Future<void> _confirmClearHistory() async {
-    final confirmed = await showClearHistoryDialog(
-      context: context,
-      strings: _strings,
+    final confirmed = await _showConfirmDialog(
+      title: _strings.clearHistoryDialogTitle,
+      body: _strings.clearHistoryDialogBody,
+      confirmLabel: _strings.clearAll,
     );
     if (!confirmed || !mounted) return;
-    await widget.storage.clearHistory();
-    if (!mounted) return;
-    setState(() {
-      _history = <PromptHistoryItem>[];
-    });
+    await _controller.clearHistory();
     _showSnack(_strings.historyCleared);
   }
 
+  Future<void> _confirmClearCache() async {
+    final confirmed = await _showConfirmDialog(
+      title: _strings.clearCacheDialogTitle,
+      body: _strings.clearCacheDialogBody,
+      confirmLabel: _strings.clearConfirm,
+    );
+    if (!confirmed || !mounted) return;
+    await _controller.clearCacheAndCookies();
+    _showSnack(_strings.cacheCleared);
+  }
+
+  Future<void> _openSettings() async {
+    if (_isListening.value) {
+      await _stopListening();
+    }
+    if (!mounted) return;
+    await showSettingsSheet(
+      context: context,
+      controller: _controller,
+      onReloadAll: () async {
+        await _controller.reloadAllBots();
+        _showSnack(_strings.allBotsReloaded);
+      },
+      onClearHistory: () => unawaited(_confirmClearHistory()),
+      onClearCache: () => unawaited(_confirmClearCache()),
+    );
+  }
+
   Future<void> _handleBackNavigation() async {
-    // 1. Close Drawer first if open.
     if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
       Navigator.of(context).pop();
       return;
     }
 
-    // 2. Navigate back inside the active WebView if history exists.
-    final controller = _controllers[_activeService.id];
-    if (controller != null) {
-      try {
-        final canGoBack = await controller.canGoBack();
-        if (canGoBack) {
-          await controller.goBack();
-          return;
-        }
-      } catch (_) {}
-    }
+    final handledByTab = await _controller.handleBackForActiveTab();
+    if (handledByTab) return;
 
-    // 3. Quick double-tap to exit.
     final now = DateTime.now();
     if (_lastBackPress == null ||
         now.difference(_lastBackPress!) > const Duration(seconds: 2)) {
@@ -683,8 +450,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final strings = _strings;
-
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
@@ -692,232 +457,147 @@ class _HomeScreenState extends State<HomeScreen> {
           unawaited(_handleBackNavigation());
         }
       },
-      child: Scaffold(
-        key: _scaffoldKey,
-        backgroundColor: AppColors.bg,
-        resizeToAvoidBottomInset: true,
-        drawer: HistoryDrawer(
-          items: _history,
-          strings: strings,
-          onSelectPrompt: _loadPromptFromHistory,
-          onDeleteItem: (id) => unawaited(_deleteHistoryItem(id)),
-          onClearAll: () => unawaited(_confirmClearHistory()),
-        ),
-        appBar: AppBar(
-          automaticallyImplyLeading: false,
-          backgroundColor: AppColors.surface,
-          toolbarHeight: 54,
-          titleSpacing: 14,
-          title: const NeonWordmark(),
-          bottom: const PreferredSize(
-            preferredSize: Size.fromHeight(1),
-            child: Divider(height: 1, color: AppColors.border),
-          ),
-          actions: <Widget>[
-            LanguageTogglePill(
-              isHindi: _language == AppLanguage.hi,
-              onToggle: () => unawaited(_toggleLanguage()),
+      child: ValueListenableBuilder<AppLanguage>(
+        valueListenable: _controller.language,
+        builder: (context, lang, _) {
+          final strings = AppStrings.of(lang);
+
+          return Scaffold(
+            key: _scaffoldKey,
+            backgroundColor: AppColors.bg,
+            resizeToAvoidBottomInset: true,
+            drawer: ValueListenableBuilder<List<PromptHistoryItem>>(
+              valueListenable: _controller.history,
+              builder: (context, items, _) {
+                return HistoryDrawer(
+                  items: items,
+                  strings: strings,
+                  onSelectPrompt: _selectPromptFromHistory,
+                  onCopyPrompt: (text) => unawaited(
+                    _copyText(text, customMessage: strings.promptCopied),
+                  ),
+                  onSharePrompt: (text) => unawaited(_shareText(text)),
+                  onDeleteItem: (id) async {
+                    await _controller.deleteHistoryItem(id);
+                    _showSnack(strings.itemDeleted);
+                  },
+                  onClearAll: () => unawaited(_confirmClearHistory()),
+                );
+              },
             ),
-            const SizedBox(width: 4),
-            IconButton(
-              tooltip: strings.historyTooltip,
-              onPressed: () => _scaffoldKey.currentState?.openDrawer(),
-              icon: const Icon(
-                Icons.history_rounded,
-                size: 22,
-                color: AppColors.textPrimary,
-              ),
+            appBar: AppBar(
+              automaticallyImplyLeading: false,
+              backgroundColor: AppColors.surface,
+              toolbarHeight: 48,
+              titleSpacing: 12,
+              title: const NeonWordmark(),
+              actions: <Widget>[
+                IconButton(
+                  tooltip: strings.historyTooltip,
+                  onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(
+                    Icons.history_rounded,
+                    size: 21,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                IconButton(
+                  tooltip: strings.settingsTooltip,
+                  onPressed: () => unawaited(_openSettings()),
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(
+                    Icons.settings_outlined,
+                    size: 21,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
             ),
-            PopupMenuButton<_OverflowAction>(
-              tooltip: strings.menuTooltip,
-              icon: const Icon(
-                Icons.more_vert_rounded,
-                size: 22,
-                color: AppColors.textPrimary,
-              ),
-              onSelected: _handleOverflowAction,
-              itemBuilder: (context) => <PopupMenuEntry<_OverflowAction>>[
-                PopupMenuItem<_OverflowAction>(
-                  value: _OverflowAction.reload,
-                  child: _MenuRow(
-                    icon: Icons.refresh_rounded,
-                    label: strings.reloadCurrentAi,
-                    color: AppColors.brightCyan,
+            body: Column(
+              children: <Widget>[
+                // Compact segmented 4-tab bar with live status dots
+                AiTabBar(
+                  activeTabNotifier: _controller.activeTab,
+                  botNotifiers: _controller.botNotifiers,
+                  strings: strings,
+                  onSelectTab: _controller.selectTab,
+                ),
+                const Divider(height: 1, color: AppColors.border),
+
+                // Single IndexedStack: Mix Reply (0) + 3 persistent WebViews (1..3)
+                Expanded(
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: _controller.activeTab,
+                    builder: (context, activeTab, _) {
+                      return ValueListenableBuilder<Set<AiBotId>>(
+                        valueListenable: _controller.mountedBots,
+                        builder: (context, mountedBots, _) {
+                          return IndexedStack(
+                            index: activeTab,
+                            children: <Widget>[
+                              MixReplyView(
+                                controller: _controller,
+                                strings: strings,
+                                onCopyText: (t) => unawaited(_copyText(t)),
+                                onShareText: (t) => unawaited(_shareText(t)),
+                                onCopyMix: () => unawaited(_copyMix()),
+                                onShareMix: () => unawaited(_shareMix()),
+                                onRefreshExtract: () =>
+                                    unawaited(_refreshExtract()),
+                                onSmartMix: () => unawaited(_handleSmartMix()),
+                                onOpenBotTab: (bot) =>
+                                    _controller.selectTab(bot.tabIndex),
+                                onRetryBot: (bot) =>
+                                    unawaited(_controller.retryBot(bot.id)),
+                                onCopyPrompt: () => unawaited(
+                                  _copyText(
+                                    _controller.lastPrompt.value,
+                                    customMessage: strings.promptCopied,
+                                  ),
+                                ),
+                              ),
+                              for (final bot in kAiBots)
+                                mountedBots.contains(bot.id)
+                                    ? AiWebViewPane(
+                                        key: ValueKey<String>(
+                                          'bot_webview_${bot.id.key}',
+                                        ),
+                                        bot: bot,
+                                        controller: _controller,
+                                        strings: strings,
+                                        onOpenInBrowser: () =>
+                                            unawaited(_openBotInBrowser(bot)),
+                                      )
+                                    : const ColoredBox(color: AppColors.bg),
+                            ],
+                          );
+                        },
+                      );
+                    },
                   ),
                 ),
-                PopupMenuItem<_OverflowAction>(
-                  value: _OverflowAction.toggleAutoSend,
-                  child: _MenuRow(
-                    icon: _autoSendEnabled
-                        ? Icons.bolt_rounded
-                        : Icons.edit_note_rounded,
-                    label: _autoSendEnabled
-                        ? strings.autoSendLabel
-                        : strings.autoFillLabel,
-                    color: _autoSendEnabled
-                        ? AppColors.statusSent
-                        : AppColors.electricBlue,
-                    trailingText: _autoSendEnabled ? strings.on : strings.off,
-                  ),
-                ),
-                const PopupMenuDivider(height: 8),
-                PopupMenuItem<_OverflowAction>(
-                  value: _OverflowAction.openInBrowser,
-                  child: _MenuRow(
-                    icon: Icons.open_in_new_rounded,
-                    label: strings.openInBrowser,
-                    color: AppColors.electricBlue,
-                  ),
-                ),
-                PopupMenuItem<_OverflowAction>(
-                  value: _OverflowAction.toggleDesktopMode,
-                  child: _MenuRow(
-                    icon: _desktopMode
-                        ? Icons.desktop_windows_rounded
-                        : Icons.smartphone_rounded,
-                    label: _desktopMode
-                        ? strings.desktopMode
-                        : strings.mobileMode,
-                    color: AppColors.cyberPurple,
-                    trailingText: _desktopMode ? strings.on : strings.off,
-                  ),
-                ),
-                PopupMenuItem<_OverflowAction>(
-                  value: _OverflowAction.clearCache,
-                  child: _MenuRow(
-                    icon: Icons.cleaning_services_rounded,
-                    label: strings.clearCurrentCache,
-                    color: AppColors.statusQueued,
-                  ),
-                ),
-                const PopupMenuDivider(height: 8),
-                PopupMenuItem<_OverflowAction>(
-                  value: _OverflowAction.loginHelp,
-                  child: _MenuRow(
-                    icon: Icons.help_outline_rounded,
-                    label: strings.loginHelp,
-                    color: AppColors.hotPink,
-                  ),
+
+                // Shared bottom prompt composer across all 4 tabs
+                UnifiedComposer(
+                  controller: _composerController,
+                  focusNode: _composerFocus,
+                  strings: strings,
+                  autoSendNotifier: _controller.autoSend,
+                  isListeningNotifier: _isListening,
+                  isSendingNotifier: _controller.isSending,
+                  onToggleAutoSend: () => unawaited(_toggleAutoSend()),
+                  onPasteTap: () => unawaited(_handlePaste()),
+                  onClearTap: _handleClearComposer,
+                  onMicTap: () => unawaited(_handleMicTap()),
+                  onSendTap: () => unawaited(_handleSend()),
                 ),
               ],
             ),
-            const SizedBox(width: 2),
-          ],
-        ),
-        body: Column(
-          children: <Widget>[
-            // Compact scrollable AI pill tab bar
-            AiTabBar(
-              services: kAiServices,
-              activeIndex: _activeIndex,
-              mountedIndices: _mountedIndices,
-              statuses: _tabStatuses,
-              strings: strings,
-              onTabSelected: _selectTab,
-            ),
-
-            // Full-height lazy-loaded IndexedStack (no PageView gesture conflicts)
-            Expanded(
-              child: IndexedStack(
-                index: _activeIndex,
-                children: List<Widget>.generate(kAiServices.length, (index) {
-                  if (!_mountedIndices.contains(index)) {
-                    return const ColoredBox(color: AppColors.bg);
-                  }
-                  final service = kAiServices[index];
-                  return AiWebViewPane(
-                    key: ValueKey<String>('webview_${service.id}'),
-                    service: service,
-                    strings: strings,
-                    desktopMode: _desktopMode,
-                    onControllerReady: (controller) {
-                      _controllers[service.id] = controller;
-                    },
-                    onPageLoaded: (loadedService) {
-                      unawaited(_flushPendingPrompt(loadedService));
-                    },
-                    onOpenInBrowser: () => unawaited(_openCurrentInBrowser()),
-                  );
-                }),
-              ),
-            ),
-
-            // Slim pinned quick-action bar
-            QuickActionBar(
-              strings: strings,
-              onPrev: _prevTab,
-              onNext: _nextTab,
-              onCopyReply: () => unawaited(_handleCopyReply()),
-              onShare: () => unawaited(_handleShare()),
-              onRePaste: () => unawaited(_handleRePaste()),
-            ),
-
-            // Sticky bottom unified composer
-            UnifiedComposer(
-              controller: _composerController,
-              focusNode: _composerFocus,
-              strings: strings,
-              isListening: _isListening,
-              isSending: _isSending,
-              onMicTap: () => unawaited(_handleMicTap()),
-              onSendTap: () => unawaited(_handleSend()),
-            ),
-          ],
-        ),
+          );
+        },
       ),
-    );
-  }
-}
-
-class _MenuRow extends StatelessWidget {
-  const _MenuRow({
-    required this.icon,
-    required this.label,
-    required this.color,
-    this.trailingText,
-  });
-
-  final IconData icon;
-  final String label;
-  final Color color;
-  final String? trailingText;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: <Widget>[
-        Icon(icon, size: 19, color: color),
-        const SizedBox(width: 11),
-        Expanded(
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: AppColors.textPrimary,
-              fontSize: 13.5,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ),
-        if (trailingText != null) ...<Widget>[
-          const SizedBox(width: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: color.withValues(alpha: 0.4)),
-            ),
-            child: Text(
-              trailingText!,
-              style: TextStyle(
-                color: color,
-                fontSize: 10,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-        ],
-      ],
     );
   }
 }

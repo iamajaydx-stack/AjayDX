@@ -3,19 +3,19 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../i18n/app_strings.dart';
-import '../models/ai_service.dart';
+import '../models/ai_bot.dart';
 
-/// Defensive local persistence layer backed by SharedPreferences.
-/// Never throws on corrupted JSON or storage errors.
+/// Defensive local persistence backed by SharedPreferences.
+/// Gracefully handles corrupted JSON and legacy 6-bot entries.
 class StorageService {
   StorageService(this._prefs);
 
   static const String _keyLanguage = 'ajaydx_language';
   static const String _keyAutoSend = 'ajaydx_auto_send';
-  static const String _keyDesktopMode = 'ajaydx_desktop_mode';
+  static const String _keySmartMixTarget = 'ajaydx_smart_mix_target';
   static const String _keyLastPrompt = 'ajaydx_last_prompt';
   static const String _keyHistory = 'ajaydx_history_v1';
-  static const int _maxHistoryItems = 120;
+  static const int _maxHistoryItems = 100;
 
   final SharedPreferences _prefs;
 
@@ -40,9 +40,9 @@ class StorageService {
 
   bool loadAutoSend() {
     try {
-      return _prefs.getBool(_keyAutoSend) ?? false;
+      return _prefs.getBool(_keyAutoSend) ?? true;
     } catch (_) {
-      return false;
+      return true;
     }
   }
 
@@ -52,17 +52,17 @@ class StorageService {
     } catch (_) {}
   }
 
-  bool loadDesktopMode() {
+  SmartMixTarget loadSmartMixTarget() {
     try {
-      return _prefs.getBool(_keyDesktopMode) ?? false;
+      return SmartMixTarget.fromKey(_prefs.getString(_keySmartMixTarget));
     } catch (_) {
-      return false;
+      return SmartMixTarget.auto;
     }
   }
 
-  Future<void> saveDesktopMode(bool enabled) async {
+  Future<void> saveSmartMixTarget(SmartMixTarget target) async {
     try {
-      await _prefs.setBool(_keyDesktopMode, enabled);
+      await _prefs.setString(_keySmartMixTarget, target.key);
     } catch (_) {}
   }
 
@@ -91,7 +91,9 @@ class StorageService {
         final item = PromptHistoryItem.fromJson(entry);
         if (item != null) items.add(item);
       }
-      return items;
+      return items.length > _maxHistoryItems
+          ? items.sublist(0, _maxHistoryItems)
+          : items;
     } catch (_) {
       return <PromptHistoryItem>[];
     }
@@ -109,22 +111,23 @@ class StorageService {
 
   Future<List<PromptHistoryItem>> addHistoryItem(
     List<PromptHistoryItem> current,
-    String text,
-  ) async {
+    String text, {
+    Map<AiBotId, String> replies = const <AiBotId, String>{},
+  }) async {
     final cleaned = text.trim();
     if (cleaned.isEmpty) return current;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final updated = List<PromptHistoryItem>.from(current);
-    // Avoid back-to-back exact duplicate spam while keeping timestamp fresh.
-    updated.removeWhere((item) => item.text == cleaned);
-    updated.insert(
-      0,
-      PromptHistoryItem(
-        id: '${nowMs}_${cleaned.hashCode}',
-        text: cleaned,
-        timestampMs: nowMs,
-      ),
-    );
+    final updated = List<PromptHistoryItem>.from(current)
+      ..removeWhere((item) => item.text == cleaned)
+      ..insert(
+        0,
+        PromptHistoryItem(
+          id: '${nowMs}_${cleaned.hashCode}',
+          text: cleaned,
+          timestampMs: nowMs,
+          replies: replies,
+        ),
+      );
     final capped = updated.length > _maxHistoryItems
         ? updated.sublist(0, _maxHistoryItems)
         : updated;
